@@ -617,6 +617,13 @@ class SummaryHubKeyHandler:
         )
 
     def on_press(self, context: KeyActionContext) -> dict[str, Any]:
+        if context.page_manager.is_sleeping:
+            return {
+                "status": "ok",
+                "action": context.suffix or context.action_id,
+                "focused": False,
+                "info": "スリープ中のためフォーカスをスキップしました",
+            }
         primary = context.page_manager.get_primary_session(settings=context.settings)
         result: dict[str, Any] = {
             "status": "ok",
