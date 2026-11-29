@@ -422,23 +422,39 @@ def test_quota_reader_uses_language_server_without_subprocess(mock_antigravity_e
         def __exit__(self, *args: object) -> None:
             return None
 
+    class FakeOpener:
+        def __init__(self) -> None:
+            self.calls: list[tuple[object, dict[str, object]]] = []
+
+        def open(self, req: object, **kwargs: object) -> FakeHttpResponse:
+            self.calls.append((req, kwargs))
+            return FakeHttpResponse()
+
+    fake_opener = FakeOpener()
+
     with (
         patch(
             "src.antigravity_monitor.quota_reader._is_hub_process_alive",
             side_effect=lambda pid: pid == 11768,
         ),
         patch(
-            "src.antigravity_monitor.quota_reader.urllib.request.urlopen",
-            return_value=FakeHttpResponse(),
-        ) as mock_urlopen,
+            "src.antigravity_monitor.quota_reader.urllib.request.build_opener",
+            return_value=fake_opener,
+        ) as mock_build_opener,
         patch("src.antigravity_monitor.quota_reader.subprocess.run") as mock_run,
     ):
         reader = QuotaReader(base_dir=mock_antigravity_env)
         stats = reader.get_quota_stats(force=True)
 
     assert not mock_run.called
-    assert mock_urlopen.called
-    req = mock_urlopen.call_args.args[0]
+    assert mock_build_opener.called
+    import urllib.request
+
+    proxy_handler = mock_build_opener.call_args.args[0]
+    assert isinstance(proxy_handler, urllib.request.ProxyHandler)
+    assert proxy_handler.proxies == {}
+    assert len(fake_opener.calls) == 1
+    req = fake_opener.calls[0][0]
     assert req.full_url == (
         "http://127.0.0.1:55638/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
     )
@@ -455,11 +471,20 @@ def test_quota_reader_uses_language_server_without_subprocess(mock_antigravity_e
     assert stats["argon_weekly"].model_group == "Argon"
 
 
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: __import__("urllib.error").error.URLError("connection refused"),
+        lambda: __import__("http.client").client.RemoteDisconnected(
+            "Remote end closed connection without response"
+        ),
+        lambda: __import__("http.client").client.BadStatusLine("bad status"),
+    ],
+)
 def test_quota_reader_falls_back_to_agy_when_language_server_fails(
     mock_antigravity_env: Path,
+    exc_factory,
 ):
-    import urllib.error
-
     daemon_dir = mock_antigravity_env / "daemon"
     daemon_dir.mkdir(parents=True, exist_ok=True)
     (daemon_dir / "hub_55638.json").write_text(
@@ -472,14 +497,18 @@ def test_quota_reader_falls_back_to_agy_when_language_server_fails(
         stderr = ""
         returncode = 0
 
+    class FailingOpener:
+        def open(self, req: object, **kwargs: object) -> object:
+            raise exc_factory()
+
     with (
         patch(
             "src.antigravity_monitor.quota_reader._is_hub_process_alive",
             return_value=True,
         ),
         patch(
-            "src.antigravity_monitor.quota_reader.urllib.request.urlopen",
-            side_effect=urllib.error.URLError("connection refused"),
+            "src.antigravity_monitor.quota_reader.urllib.request.build_opener",
+            return_value=FailingOpener(),
         ),
         patch(
             "src.antigravity_monitor.quota_reader.subprocess.run",
@@ -507,6 +536,56 @@ def test_is_hub_process_alive_cross_platform():
     if sys.platform == "win32":
         # Current test process is python.exe, so recycled-PID protection rejects it.
         assert _is_hub_process_alive(os.getpid()) is False
+
+    class FakeKernel32:
+        def __init__(self, exe_path: str | None) -> None:
+            self.exe_path = exe_path
+            self.closed: list[int] = []
+
+        def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
+            return 0x100000001
+
+        def GetExitCodeProcess(self, handle: int, out_ptr: object) -> int:
+            out_ptr._obj.value = 259
+            return 1
+
+        def QueryFullProcessImageNameW(
+            self, handle: int, flags: int, buf: object, size_ptr: object
+        ) -> int:
+            if self.exe_path is None:
+                return 0
+            buf.value = self.exe_path
+            size_ptr._obj.value = len(self.exe_path)
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            self.closed.append(handle)
+            return 1
+
+    with patch("sys.platform", "win32"):
+        fake_fail = FakeKernel32(exe_path=None)
+        with patch(
+            "src.antigravity_monitor.quota_reader._get_win32_kernel32",
+            return_value=fake_fail,
+        ):
+            assert _is_hub_process_alive(11768) is False
+            assert fake_fail.closed == [0x100000001]
+
+        fake_ls = FakeKernel32(exe_path=r"C:\Antigravity\language_server.exe")
+        with patch(
+            "src.antigravity_monitor.quota_reader._get_win32_kernel32",
+            return_value=fake_ls,
+        ):
+            assert _is_hub_process_alive(11768) is True
+            assert fake_ls.closed == [0x100000001]
+
+        fake_other = FakeKernel32(exe_path=r"C:\Windows\System32\svchost.exe")
+        with patch(
+            "src.antigravity_monitor.quota_reader._get_win32_kernel32",
+            return_value=fake_other,
+        ):
+            assert _is_hub_process_alive(11768) is False
+            assert fake_other.closed == [0x100000001]
 
     with patch("sys.platform", "linux"):
         with patch("src.antigravity_monitor.quota_reader.os.kill", return_value=None):

@@ -10,6 +10,8 @@ and falling back to Antigravity's agy CLI when no active hub is reachable.
 from __future__ import annotations
 
 import ctypes
+import functools
+import http.client
 import json
 import logging
 import os
@@ -144,9 +146,7 @@ def _classify_quota_bucket(
     window_lower = window.strip().lower()
 
     is_argon = "argon" in group_lower or "argon" in limit_lower or "argon" in bucket_lower
-    is_gemini = (
-        "gemini" in group_lower or bucket_lower.startswith("gemini")
-    ) and not is_argon
+    is_gemini = ("gemini" in group_lower or bucket_lower.startswith("gemini")) and not is_argon
 
     if is_argon:
         model_group = "Argon"
@@ -185,17 +185,41 @@ def _build_quota_info(
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _get_win32_kernel32() -> Any | None:
+    """Return a private kernel32 WinDLL instance with explicit 64-bit HANDLE signatures."""
+    if sys.platform != "win32" or not hasattr(ctypes, "WinDLL"):
+        return None
+
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
 def _is_hub_process_alive(pid: int) -> bool:
     """Return True if pid refers to a live language server process."""
     if pid <= 0:
         return False
 
     if sys.platform == "win32":
-        windll = getattr(ctypes, "windll", None)
-        if windll is not None:
+        kernel32 = _get_win32_kernel32()
+        if kernel32 is not None:
             from ctypes import wintypes
 
-            kernel32 = windll.kernel32
             handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 return False
@@ -207,14 +231,14 @@ def _is_hub_process_alive(pid: int) -> bool:
                 ):
                     return False
 
-                # Reject recycled PIDs belonging to unrelated Windows processes.
-                if hasattr(kernel32, "QueryFullProcessImageNameW"):
-                    buf = ctypes.create_unicode_buffer(1024)
-                    size = wintypes.DWORD(len(buf))
-                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                        exe_name = Path(buf.value).name.lower()
-                        if not any(tok in exe_name for tok in _LS_EXE_NAME_TOKENS):
-                            return False
+                # Reject recycled PIDs or unreadable image names (fail closed).
+                buf = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(len(buf))
+                if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    return False
+                exe_name = Path(buf.value).name.lower()
+                if not any(tok in exe_name for tok in _LS_EXE_NAME_TOKENS):
+                    return False
                 return True
             finally:
                 kernel32.CloseHandle(handle)
@@ -336,9 +360,7 @@ class QuotaReader:
 
             pid = data.get("pid")
             if pid is not None and (
-                not isinstance(pid, int)
-                or isinstance(pid, bool)
-                or not _is_hub_process_alive(pid)
+                not isinstance(pid, int) or isinstance(pid, bool) or not _is_hub_process_alive(pid)
             ):
                 continue
 
@@ -372,13 +394,20 @@ class QuotaReader:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=_LS_REQUEST_TIMEOUT_SECONDS) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=_LS_REQUEST_TIMEOUT_SECONDS) as resp:
                 status = getattr(resp, "status", 200)
                 if status != 200:
                     return None
                 payload = json.loads(resp.read().decode("utf-8"))
                 return payload if isinstance(payload, dict) else None
-        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as e:
+        except (
+            OSError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+            ValueError,
+        ) as e:
             logger.debug("Language server quota query failed on port %d: %s", http_port, e)
             return None
 
