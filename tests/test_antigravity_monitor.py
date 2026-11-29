@@ -1706,6 +1706,80 @@ def test_data_collector_sleep_mode_pauses_polling_and_resumes(tmp_path: Path) ->
         collector.stop()
 
 
+def test_data_collector_restart_while_sleeping_does_not_busy_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    from src.antigravity_monitor.collector import DataCollector
+    from src.antigravity_monitor.state_store import StateStore
+
+    store = StateStore()
+    detector = MagicMock()
+    detector.list_sessions.return_value = []
+    quota_reader = MagicMock()
+    quota_reader.get_quota_stats.return_value = {}
+
+    collector = DataCollector(
+        state_store=store,
+        session_detector=detector,
+        quota_reader=quota_reader,
+        session_poll_interval=0.02,
+        quota_poll_interval=0.05,
+    )
+
+    assert collector.set_sleeping(True) is True
+    collector.start()
+    time.sleep(0.05)
+    collector.stop()
+    assert collector._wake_event.is_set() is True
+
+    wait_calls = 0
+    wait_lock = threading.Lock()
+    both_waiting = threading.Event()
+    original_wait = collector._wake_event.wait
+
+    def spy_wait(timeout: float | None = None) -> bool:
+        nonlocal wait_calls
+        with wait_lock:
+            wait_calls += 1
+            if wait_calls >= 2:
+                both_waiting.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(collector._wake_event, "wait", spy_wait)
+
+    collector.start()
+    try:
+        assert collector._wake_event.is_set() is False
+        assert collector._quota_request_queue.empty() is True
+        assert both_waiting.wait(timeout=1.0) is True
+
+        # Stay in sleep mode briefly and confirm neither loop busy-spins on _wake_event.wait()
+        time.sleep(0.1)
+        assert wait_calls == 2
+        assert detector.list_sessions.call_count == 0
+        assert quota_reader.get_quota_stats.call_count == 0
+
+        # Wake up and confirm polling resumes normally
+        assert collector.set_sleeping(False) is False
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            if (
+                detector.list_sessions.call_count > 0
+                and quota_reader.get_quota_stats.call_count > 0
+            ):
+                break
+            time.sleep(0.01)
+
+        assert detector.list_sessions.call_count > 0
+        assert quota_reader.get_quota_stats.call_count > 0
+    finally:
+        collector.stop()
+
+
 def test_monitor_toggle_key_updates_bridge_hub_and_collector() -> None:
     import asyncio
     import urllib.parse
