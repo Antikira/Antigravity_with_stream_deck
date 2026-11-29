@@ -294,7 +294,7 @@ def test_quota_reader_windows_creationflags(
             _, kwargs = mock_run.call_args
             assert kwargs.get("stdin") == subprocess.DEVNULL
             assert kwargs.get("env") is not None
-            assert kwargs["env"].get("AGY_CLI_DISABLE_AUTO_UPDATE") == "1"
+            assert kwargs["env"].get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
             assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in os.environ
             assert kwargs.get("creationflags") == getattr(
                 subprocess, "CREATE_NO_WINDOW", 0x08000000
@@ -315,9 +315,207 @@ def test_quota_reader_windows_creationflags(
             _, kwargs = mock_run.call_args
             assert kwargs.get("stdin") == subprocess.DEVNULL
             assert kwargs.get("env") is not None
-            assert kwargs["env"].get("AGY_CLI_DISABLE_AUTO_UPDATE") == "1"
+            assert kwargs["env"].get("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"
             assert "AGY_CLI_DISABLE_AUTO_UPDATE" not in os.environ
             assert "creationflags" not in kwargs
+
+
+def test_quota_reader_uses_language_server_without_subprocess(mock_antigravity_env: Path):
+    import os
+
+    daemon_dir = mock_antigravity_env / "daemon"
+    daemon_dir.mkdir(parents=True, exist_ok=True)
+
+    live_hub = daemon_dir / "hub_55638.json"
+    live_hub.write_text(
+        json.dumps(
+            {
+                "pid": 11768,
+                "httpPort": 55638,
+                "httpsPort": 55637,
+                "csrfToken": "live-csrf-token",
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_hub = daemon_dir / "hub_51212.json"
+    stale_hub.write_text(
+        json.dumps(
+            {
+                "pid": 999999,
+                "httpPort": 51212,
+                "httpsPort": 51211,
+                "csrfToken": "stale-csrf-token",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Make stale_hub appear newer on disk so PID filtering must skip it.
+    os.utime(live_hub, (1000.0, 1000.0))
+    os.utime(stale_hub, (2000.0, 2000.0))
+
+    ls_payload = {
+        "response": {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remainingFraction": 0.85,
+                            "resetTime": "2026-10-07T08:47:04Z",
+                        },
+                        {
+                            "bucketId": "gemini-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            # Omitted remainingFraction represents 0.0 in proto3 JSON.
+                            "resetTime": "2026-10-03T02:53:20Z",
+                        },
+                    ],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "bucketId": "3p-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remainingFraction": 1,
+                        },
+                        {
+                            "bucketId": "3p-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "remainingFraction": 0.97,
+                            "resetTime": "2026-10-03T06:27:25Z",
+                        },
+                    ],
+                },
+                {
+                    "displayName": "Gemini 4 Argon",
+                    "buckets": [
+                        {
+                            "bucketId": "argon-weekly",
+                            "displayName": "Gemini 4 Argon Weekly Limit",
+                            "window": "weekly",
+                            "remainingFraction": 0.75,
+                            "resetTime": "2026-10-08T12:00:00Z",
+                        }
+                    ],
+                },
+            ]
+        }
+    }
+
+    class FakeHttpResponse:
+        status = 200
+
+        def read(self) -> bytes:
+            return json.dumps(ls_payload).encode("utf-8")
+
+        def __enter__(self) -> FakeHttpResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    with (
+        patch(
+            "src.antigravity_monitor.quota_reader._is_hub_process_alive",
+            side_effect=lambda pid: pid == 11768,
+        ),
+        patch(
+            "src.antigravity_monitor.quota_reader.urllib.request.urlopen",
+            return_value=FakeHttpResponse(),
+        ) as mock_urlopen,
+        patch("src.antigravity_monitor.quota_reader.subprocess.run") as mock_run,
+    ):
+        reader = QuotaReader(base_dir=mock_antigravity_env)
+        stats = reader.get_quota_stats(force=True)
+
+    assert not mock_run.called
+    assert mock_urlopen.called
+    req = mock_urlopen.call_args.args[0]
+    assert req.full_url == (
+        "http://127.0.0.1:55638/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+    )
+    assert req.get_header("X-codeium-csrf-token") == "live-csrf-token"
+    assert req.get_header("Connect-protocol-version") == "1"
+    assert json.loads(req.data.decode("utf-8")) == {"forceRefresh": True}
+
+    assert stats["gemini_5h"].remaining_percent == pytest.approx(0.0)
+    assert stats["gemini_weekly"].remaining_percent == pytest.approx(85.0)
+    assert stats["gpt_5h"].remaining_percent == pytest.approx(97.0)
+    assert stats["gpt_weekly"].remaining_percent == pytest.approx(100.0)
+    assert stats["gpt_weekly"].oldest_token_time is None
+    assert stats["argon_weekly"].remaining_percent == pytest.approx(75.0)
+    assert stats["argon_weekly"].model_group == "Argon"
+
+
+def test_quota_reader_falls_back_to_agy_when_language_server_fails(
+    mock_antigravity_env: Path,
+):
+    import urllib.error
+
+    daemon_dir = mock_antigravity_env / "daemon"
+    daemon_dir.mkdir(parents=True, exist_ok=True)
+    (daemon_dir / "hub_55638.json").write_text(
+        json.dumps({"pid": 11768, "httpPort": 55638, "csrfToken": "tok"}),
+        encoding="utf-8",
+    )
+
+    class FakeResult:
+        stdout = MOCK_AGY_OUTPUT
+        stderr = ""
+        returncode = 0
+
+    with (
+        patch(
+            "src.antigravity_monitor.quota_reader._is_hub_process_alive",
+            return_value=True,
+        ),
+        patch(
+            "src.antigravity_monitor.quota_reader.urllib.request.urlopen",
+            side_effect=urllib.error.URLError("connection refused"),
+        ),
+        patch(
+            "src.antigravity_monitor.quota_reader.subprocess.run",
+            return_value=FakeResult(),
+        ) as mock_run,
+    ):
+        reader = QuotaReader(base_dir=mock_antigravity_env)
+        stats = reader.get_quota_stats(force=True)
+
+    assert mock_run.called
+    assert mock_run.call_args.kwargs["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert stats["gemini_5h"].remaining_percent == 25.0
+    assert stats["argon_weekly"].remaining_percent == 75.0
+
+
+def test_is_hub_process_alive_cross_platform():
+    import os
+    import sys
+
+    from src.antigravity_monitor.quota_reader import _is_hub_process_alive
+
+    assert _is_hub_process_alive(0) is False
+    assert _is_hub_process_alive(-5) is False
+
+    if sys.platform == "win32":
+        # Current test process is python.exe, so recycled-PID protection rejects it.
+        assert _is_hub_process_alive(os.getpid()) is False
+
+    with patch("sys.platform", "linux"):
+        with patch("src.antigravity_monitor.quota_reader.os.kill", return_value=None):
+            assert _is_hub_process_alive(1234) is True
+        with patch(
+            "src.antigravity_monitor.quota_reader.os.kill",
+            side_effect=ProcessLookupError(),
+        ):
+            assert _is_hub_process_alive(1234) is False
 
 
 # ---------------------------------------------------------------------------

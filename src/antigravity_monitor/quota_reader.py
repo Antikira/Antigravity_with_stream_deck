@@ -3,11 +3,14 @@
 Calculates token usage and estimated rate limit consumption for:
 - 5-hour limit
 - Weekly limit (7 days)
-based on Antigravity's agy CLI.
+preferring the running Antigravity Language Server HTTP API (zero subprocesses)
+and falling back to Antigravity's agy CLI when no active hub is reachable.
 """
 
 from __future__ import annotations
 
+import ctypes
+import json
 import logging
 import os
 import shutil
@@ -15,12 +18,20 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
+
+_LS_QUOTA_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
+_LS_REQUEST_TIMEOUT_SECONDS = 3.0
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_LS_EXE_NAME_TOKENS = ("language_server", "antigravity", "agy")
 
 
 def _format_tokens(num: int) -> str:
@@ -120,8 +131,103 @@ class QuotaInfo:
         return "normal"
 
 
+def _classify_quota_bucket(
+    group_name: str,
+    limit_name: str,
+    bucket_id: str = "",
+    window: str = "",
+) -> tuple[str, str, str, str] | None:
+    """Map model group and window metadata to (key, window_name, label, model_group)."""
+    group_lower = group_name.lower()
+    limit_lower = limit_name.lower()
+    bucket_lower = bucket_id.lower()
+    window_lower = window.strip().lower()
+
+    is_argon = "argon" in group_lower or "argon" in limit_lower or "argon" in bucket_lower
+    is_gemini = (
+        "gemini" in group_lower or bucket_lower.startswith("gemini")
+    ) and not is_argon
+
+    if is_argon:
+        model_group = "Argon"
+        prefix = "argon"
+    elif is_gemini:
+        model_group = "Gemini"
+        prefix = "gemini"
+    else:
+        model_group = "GPT/Claude"
+        prefix = "gpt"
+
+    if window_lower == "5h" or "five hour" in limit_lower or bucket_lower.endswith("-5h"):
+        return f"{prefix}_5h", "5H", "5H", model_group
+    if window_lower == "weekly" or "weekly" in limit_lower or bucket_lower.endswith("-weekly"):
+        return f"{prefix}_weekly", "7D", "週間", model_group
+    return None
+
+
+def _build_quota_info(
+    window_name: str,
+    label: str,
+    model_group: str,
+    remaining_percent: float,
+    reset_time: datetime | None,
+    now: datetime,
+) -> QuotaInfo:
+    """Construct a QuotaInfo with normalized reset countdown."""
+    reset_in_seconds = max(0, int((reset_time - now).total_seconds())) if reset_time else 0
+    return QuotaInfo(
+        window_name=window_name,
+        label=label,
+        model_group=model_group,
+        remaining_percent=remaining_percent,
+        oldest_token_time=reset_time,
+        reset_in_seconds=reset_in_seconds,
+    )
+
+
+def _is_hub_process_alive(pid: int) -> bool:
+    """Return True if pid refers to a live language server process."""
+    if pid <= 0:
+        return False
+
+    if sys.platform == "win32":
+        windll = getattr(ctypes, "windll", None)
+        if windll is not None:
+            from ctypes import wintypes
+
+            kernel32 = windll.kernel32
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD()
+                if (
+                    not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                    or exit_code.value != _STILL_ACTIVE
+                ):
+                    return False
+
+                # Reject recycled PIDs belonging to unrelated Windows processes.
+                if hasattr(kernel32, "QueryFullProcessImageNameW"):
+                    buf = ctypes.create_unicode_buffer(1024)
+                    size = wintypes.DWORD(len(buf))
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        exe_name = Path(buf.value).name.lower()
+                        if not any(tok in exe_name for tok in _LS_EXE_NAME_TOKENS):
+                            return False
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
 class QuotaReader:
-    """Reads and calculates quota consumption using agy CLI with caching and async support."""
+    """Reads quota consumption via Language Server HTTP API with agy CLI fallback."""
 
     DEFAULT_TTL_SECONDS = 120.0
 
@@ -137,6 +243,7 @@ class QuotaReader:
             self.base_dir = Path(base_dir)
 
         self.brain_dir = self.base_dir / "brain"
+        self.daemon_dir = self.base_dir / "daemon"
         self.cache_ttl_seconds = cache_ttl_seconds
         self._cached_stats: dict[str, QuotaInfo] = {}
         self._last_fetch_time: float = 0.0
@@ -156,7 +263,7 @@ class QuotaReader:
             return dict(self._cached_stats)
 
     def get_quota_stats(self, force: bool = False) -> dict[str, QuotaInfo]:
-        """Calculate quota statistics using agy -p /usage with caching support."""
+        """Calculate quota statistics using Language Server API or agy fallback."""
         if not force and self.is_cache_valid:
             return self.get_cached_stats()
 
@@ -205,10 +312,167 @@ class QuotaReader:
         thread = threading.Thread(target=_worker, daemon=True, name="QuotaFetchThread")
         thread.start()
 
+    def _iter_active_hub_endpoints(self) -> list[tuple[int, str]]:
+        """Discover live Antigravity Language Server HTTP endpoints from daemon hub files."""
+        if not self.daemon_dir.is_dir():
+            return []
+
+        candidates: list[tuple[float, Path]] = []
+        for hub_file in self.daemon_dir.glob("hub_*.json"):
+            try:
+                candidates.append((hub_file.stat().st_mtime, hub_file))
+            except OSError:
+                continue
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        endpoints: list[tuple[int, str]] = []
+        for _, hub_file in candidates:
+            try:
+                data = json.loads(hub_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+
+            pid = data.get("pid")
+            if pid is not None and (
+                not isinstance(pid, int)
+                or isinstance(pid, bool)
+                or not _is_hub_process_alive(pid)
+            ):
+                continue
+
+            http_port = data.get("httpPort")
+            csrf_token = data.get("csrfToken")
+            if (
+                not isinstance(http_port, int)
+                or isinstance(http_port, bool)
+                or not (1 <= http_port <= 65535)
+                or not isinstance(csrf_token, str)
+                or not csrf_token
+            ):
+                continue
+
+            endpoints.append((http_port, csrf_token))
+        return endpoints
+
+    def _query_language_server_quota(
+        self, http_port: int, csrf_token: str
+    ) -> dict[str, Any] | None:
+        """Query RetrieveUserQuotaSummary on a running Antigravity Language Server."""
+        url = f"http://127.0.0.1:{http_port}{_LS_QUOTA_PATH}"
+        req = urllib.request.Request(
+            url,
+            data=b'{"forceRefresh": true}',
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-codeium-csrf-token": csrf_token,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=_LS_REQUEST_TIMEOUT_SECONDS) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    return None
+                payload = json.loads(resp.read().decode("utf-8"))
+                return payload if isinstance(payload, dict) else None
+        except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError) as e:
+            logger.debug("Language server quota query failed on port %d: %s", http_port, e)
+            return None
+
+    def _parse_quota_summary_response(
+        self, payload: dict[str, Any], now: datetime
+    ) -> dict[str, QuotaInfo]:
+        """Parse RetrieveUserQuotaSummary JSON response into QuotaInfo objects."""
+        summary = payload.get("response") or payload.get("summary") or payload
+        if not isinstance(summary, dict):
+            return {}
+
+        stats: dict[str, QuotaInfo] = {}
+        groups = summary.get("groups")
+        if isinstance(groups, list):
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                group_name = str(group.get("displayName") or "")
+                buckets = group.get("buckets")
+                if not isinstance(buckets, list):
+                    continue
+                self._collect_summary_buckets(stats, buckets, group_name, now)
+
+        top_buckets = summary.get("buckets")
+        if isinstance(top_buckets, list):
+            self._collect_summary_buckets(stats, top_buckets, "", now, overwrite=False)
+
+        return stats
+
+    def _collect_summary_buckets(
+        self,
+        stats: dict[str, QuotaInfo],
+        buckets: list[Any],
+        group_name: str,
+        now: datetime,
+        overwrite: bool = True,
+    ) -> None:
+        """Parse a list of summary bucket dicts into stats."""
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            bucket_id = str(bucket.get("bucketId") or "")
+            bucket_name = str(bucket.get("displayName") or "")
+            window = str(bucket.get("window") or "")
+            classified = _classify_quota_bucket(
+                group_name=group_name,
+                limit_name=bucket_name,
+                bucket_id=bucket_id,
+                window=window,
+            )
+            if not classified:
+                continue
+
+            key, window_name, label, model_group = classified
+            if not overwrite and key in stats:
+                continue
+
+            # Proto3 JSON omits remainingFraction when 0.0.
+            raw_fraction = bucket.get("remainingFraction", 0.0)
+            try:
+                remaining_percent = min(100.0, max(0.0, float(raw_fraction) * 100.0))
+            except (TypeError, ValueError):
+                remaining_percent = 0.0
+
+            reset_time_str = bucket.get("resetTime")
+            reset_time = (
+                _parse_iso_datetime(str(reset_time_str))
+                if isinstance(reset_time_str, str) and reset_time_str.strip()
+                else None
+            )
+            stats[key] = _build_quota_info(
+                window_name=window_name,
+                label=label,
+                model_group=model_group,
+                remaining_percent=remaining_percent,
+                reset_time=reset_time,
+                now=now,
+            )
+
+    def _fetch_usage_from_language_server(self) -> dict[str, QuotaInfo]:
+        """Try fetching quota stats from a running Antigravity Language Server."""
+        for http_port, csrf_token in self._iter_active_hub_endpoints():
+            payload = self._query_language_server_quota(http_port, csrf_token)
+            if not payload:
+                continue
+            stats = self._parse_quota_summary_response(payload, datetime.now(timezone.utc))
+            if stats:
+                return stats
+        return {}
+
     def _run_agy_command(self) -> str | None:
         """Execute the agy command and return its stdout."""
         try:
-            kwargs = {}
+            kwargs: dict[str, Any] = {}
             if sys.platform == "win32":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 if hasattr(subprocess, "STARTUPINFO"):
@@ -218,10 +482,10 @@ class QuotaReader:
                     kwargs["startupinfo"] = startupinfo
 
             agy_executable = shutil.which("agy") or "agy"
-            # Suppress agy CLI's detached background auto-updater (--bg-updater),
-            # which otherwise spawns WindowsTerminal.exe and steals foreground focus.
+            # Suppress agy CLI's detached background auto-updater (--bg-updater);
+            # agy.EXE strictly checks os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "true".
             env = os.environ.copy()
-            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
             result = subprocess.run(
                 [agy_executable, "-p", "/usage"],
                 capture_output=True,
@@ -239,63 +503,49 @@ class QuotaReader:
 
     def _parse_usage_output(self, output: str, now: datetime) -> dict[str, QuotaInfo]:
         """Parse the output of the agy command into QuotaInfo objects."""
-        stats = {}
+        stats: dict[str, QuotaInfo] = {}
         for line in output.strip().split("\n"):
             if not line.strip():
                 continue
             parts = line.split("\t")
-            if len(parts) >= 4:
-                model_group_raw = parts[0].strip()
-                limit_type = parts[1].strip()
-                rem_pct_str = parts[2].strip().rstrip("%")
-                reset_time_str = parts[3].strip()
+            if len(parts) < 4:
+                continue
 
-                try:
-                    remaining_percent = float(rem_pct_str)
-                except ValueError:
-                    remaining_percent = 0.0
+            model_group_raw = parts[0].strip()
+            limit_type = parts[1].strip()
+            rem_pct_str = parts[2].strip().rstrip("%")
+            reset_time_str = parts[3].strip()
 
-                reset_time = _parse_iso_datetime(reset_time_str)
-                reset_in_seconds = 0
-                if reset_time:
-                    reset_in_seconds = max(0, int((reset_time - now).total_seconds()))
+            classified = _classify_quota_bucket(
+                group_name=model_group_raw,
+                limit_name=limit_type,
+            )
+            if not classified:
+                continue
 
-                is_argon = "Argon" in model_group_raw or "Argon" in limit_type
-                is_gemini = "Gemini" in model_group_raw and not is_argon
+            try:
+                remaining_percent = float(rem_pct_str)
+            except ValueError:
+                remaining_percent = 0.0
 
-                if is_argon:
-                    model_group = "Argon"
-                    prefix = "argon"
-                elif is_gemini:
-                    model_group = "Gemini"
-                    prefix = "gemini"
-                else:
-                    model_group = "GPT/Claude"
-                    prefix = "gpt"
-
-                if "Five Hour" in limit_type:
-                    window_name = "5H"
-                    label = "5H"
-                    key = f"{prefix}_5h"
-                elif "Weekly" in limit_type:
-                    window_name = "7D"
-                    label = "週間"
-                    key = f"{prefix}_weekly"
-                else:
-                    continue
-
-                stats[key] = QuotaInfo(
-                    window_name=window_name,
-                    label=label,
-                    model_group=model_group,
-                    remaining_percent=remaining_percent,
-                    oldest_token_time=reset_time,
-                    reset_in_seconds=reset_in_seconds,
-                )
+            key, window_name, label, model_group = classified
+            reset_time = _parse_iso_datetime(reset_time_str)
+            stats[key] = _build_quota_info(
+                window_name=window_name,
+                label=label,
+                model_group=model_group,
+                remaining_percent=remaining_percent,
+                reset_time=reset_time,
+                now=now,
+            )
         return stats
 
     def _fetch_usage_sync(self) -> dict[str, QuotaInfo]:
-        """Run agy -p /usage synchronously and parse output."""
+        """Fetch quota stats via Language Server HTTP API, falling back to agy CLI."""
+        stats = self._fetch_usage_from_language_server()
+        if stats:
+            return stats
+
         output = self._run_agy_command()
         if not output:
             return {}
