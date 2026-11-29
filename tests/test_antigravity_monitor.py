@@ -1637,7 +1637,7 @@ def test_replace_executable_stops_locked_launcher_on_permission_error(
     assert dest_exe.read_bytes() == b"MZ-new"
 
 
-def test_data_collector_sleep_mode_pauses_polling_and_resumes(tmp_path: Path) -> None:
+def test_data_collector_sleep_mode_pauses_polling_and_resumes() -> None:
     import time
     from unittest.mock import MagicMock
 
