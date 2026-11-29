@@ -62,16 +62,21 @@ class DataCollector:
         """Return whether the collector is currently paused in sleep mode."""
         return self._sleep_event.is_set()
 
+    def _drain_quota_request_queue(self) -> None:
+        """Discard any pending items in the quota request queue."""
+        while True:
+            try:
+                self._quota_request_queue.get_nowait()
+            except queue.Empty:
+                break
+
     def _apply_sleeping_locked(self, target: bool) -> None:
         """Apply sleep/tracking transition while _mode_lock is held."""
         if target:
             self._sleep_event.set()
-            self._wake_event.clear()
-            while True:
-                try:
-                    self._quota_request_queue.get_nowait()
-                except queue.Empty:
-                    break
+            if not self._stop_event.is_set():
+                self._wake_event.clear()
+            self._drain_quota_request_queue()
             self._quota_request_queue.put(None)
             logger.info("DataCollector entered sleep mode (background polling paused).")
         else:
@@ -97,40 +102,51 @@ class DataCollector:
 
     def start(self) -> None:
         """Start the background collector threads."""
-        if self._is_running:
-            return
-        self._is_running = True
-        self._stop_event.clear()
+        with self._mode_lock:
+            if self._is_running:
+                return
+            self._is_running = True
+            self._stop_event.clear()
+            if self._sleep_event.is_set():
+                self._wake_event.clear()
+            else:
+                self._wake_event.set()
+            self._drain_quota_request_queue()
 
-        # 1. Session collection thread
-        self._session_thread = threading.Thread(
-            target=self._session_loop,
-            daemon=True,
-            name="SessionCollectorThread",
-        )
-        self._session_thread.start()
+            # 1. Session collection thread
+            self._session_thread = threading.Thread(
+                target=self._session_loop,
+                daemon=True,
+                name="SessionCollectorThread",
+            )
+            self._session_thread.start()
 
-        # 2. Quota collection thread
-        self._quota_thread = threading.Thread(
-            target=self._quota_loop,
-            daemon=True,
-            name="QuotaCollectorThread",
-        )
-        self._quota_thread.start()
+            # 2. Quota collection thread
+            self._quota_thread = threading.Thread(
+                target=self._quota_loop,
+                daemon=True,
+                name="QuotaCollectorThread",
+            )
+            self._quota_thread.start()
 
         logger.info("DataCollector threads started successfully.")
 
     def stop(self) -> None:
         """Stop all collector threads."""
-        self._is_running = False
-        self._stop_event.set()
-        self._wake_event.set()
-        self._quota_request_queue.put(None)
+        with self._mode_lock:
+            self._is_running = False
+            self._stop_event.set()
+            self._wake_event.set()
+            self._quota_request_queue.put(None)
+            session_thread = self._session_thread
+            quota_thread = self._quota_thread
+            self._session_thread = None
+            self._quota_thread = None
 
-        if self._session_thread and self._session_thread.is_alive():
-            self._session_thread.join(timeout=1.0)
-        if self._quota_thread and self._quota_thread.is_alive():
-            self._quota_thread.join(timeout=1.0)
+        if session_thread and session_thread.is_alive():
+            session_thread.join(timeout=1.0)
+        if quota_thread and quota_thread.is_alive():
+            quota_thread.join(timeout=1.0)
 
         logger.info("DataCollector stopped.")
 
