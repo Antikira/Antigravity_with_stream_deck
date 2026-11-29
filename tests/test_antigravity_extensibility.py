@@ -15,7 +15,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -1022,3 +1022,94 @@ def test_window_focuser_protocol_injection_into_bridge_and_simulator() -> None:
         SimulatorHTTPHandler.bridge = prev_bridge
 
     assert len(focuser.calls) == 4
+
+
+@pytest.mark.parametrize("use_state_store", [False, True])
+def test_summary_hub_key_handler_skips_focus_while_sleeping(use_state_store: bool) -> None:
+    """SummaryHubKeyHandler.on_press skips focusing during sleep mode and resumes on wake."""
+    session = SessionInfo(
+        conversation_id="sleep-guard-s1",
+        title="Sleep Guard App",
+        status=SessionStatus.WAITING_FOR_APPROVAL,
+        workspace_uris=["file:///D:/work/sleep_guard"],
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    class FakeSessionSource:
+        def list_sessions(
+            self,
+            limit: int = 20,
+            only_main_conversations: bool = True,
+        ) -> list[SessionInfo]:
+            return [session]
+
+    class FakeQuotaSource:
+        def get_quota_stats(self, force: bool = False) -> dict[str, QuotaInfo]:
+            return {}
+
+        def get_cached_stats(self) -> dict[str, QuotaInfo]:
+            return {}
+
+    class SpyWindowFocuser:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str] | None, str, list[str] | None]] = []
+
+        def focus_session(
+            self,
+            workspace_uris: list[str] | None = None,
+            title: str = "",
+            fallback_keywords: list[str] | None = None,
+        ) -> bool:
+            self.calls.append((workspace_uris, title, fallback_keywords))
+            return True
+
+    focuser = SpyWindowFocuser()
+    store: StateStore | None = None
+    if use_state_store:
+        store = StateStore()
+        store.update_sessions([session])
+
+    page_mgr = SessionPageManager(
+        session_detector=FakeSessionSource(),
+        quota_reader=FakeQuotaSource(),
+        state_store=store,
+    )
+    page_mgr.refresh()
+
+    if store is not None:
+        store.set_sleeping(True)
+    else:
+        page_mgr.set_sleeping(True)
+
+    with patch.object(
+        page_mgr, "get_primary_session", wraps=page_mgr.get_primary_session
+    ) as spy_primary:
+        sleeping_result = page_mgr.dispatch_key_action(
+            "com.user.antigravity.summary_hub",
+            window_focuser=focuser,
+        )
+        assert sleeping_result == {
+            "status": "ok",
+            "action": "summary_hub",
+            "focused": False,
+            "info": "スリープ中のためフォーカスをスキップしました",
+        }
+        assert focuser.calls == []
+        assert spy_primary.call_count == 0
+
+        page_mgr.set_sleeping(False)
+        awake_result = page_mgr.dispatch_key_action(
+            "com.user.antigravity.summary_hub",
+            window_focuser=focuser,
+        )
+        assert awake_result == {
+            "status": "ok",
+            "action": "summary_hub",
+            "session": "Sleep Guard App",
+            "conversation_id": "sleep-guard-s1",
+            "focused": True,
+        }
+        assert spy_primary.call_count == 1
+        assert focuser.calls == [
+            (["file:///D:/work/sleep_guard"], "Sleep Guard App", None),
+        ]
